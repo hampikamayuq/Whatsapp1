@@ -3,6 +3,7 @@ import hashlib
 import hmac
 import io
 import pathlib
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -30,6 +31,8 @@ from kommo_lead_analyzer import (
     format_seconds,
     infer_direction,
     load_delta_snapshot,
+    load_whatsapp_exports,
+    load_whatsapp_msgstore_db,
     parse_timestamp,
     render_html,
     render_markdown,
@@ -799,6 +802,118 @@ class RunProbeTest(unittest.TestCase):
         self.assertIn('"source_id": "49893"', output)
         self.assertIn("HTTP 404", output)
         self.assertIn("KOMMO_CHAT_SCOPE_ID/KOMMO_CHAT_SECRET", output)
+
+
+
+# ---------------------------------------------------------------------------
+# WhatsApp export loading
+# ---------------------------------------------------------------------------
+
+class WhatsAppExportLoadingTest(unittest.TestCase):
+    def test_loads_brazilian_txt_export_and_detects_direction(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            export = pathlib.Path(tmp) / "Maria Silva.txt"
+            export.write_text(
+                "12/05/2026, 09:00 - Maria Silva: Olá, vim do instagram e quero agendar com Dr. Ceccarelli\n"
+                "12/05/2026, 09:01 - Clínica QARA: Olá! Podemos ajudar.\n"
+                "continuação da resposta\n"
+                "12/05/2026, 09:02 - Maria Silva: Prefiro Copacabana e consulta particular\n",
+                encoding="utf-8",
+            )
+
+            leads, messages = load_whatsapp_exports(str(export), business_names=["Clínica QARA"])
+
+            self.assertEqual(len(leads), 1)
+            self.assertEqual(len(messages), 3)
+            self.assertEqual(messages[0].direction, "incoming")
+            self.assertEqual(messages[1].direction, "outgoing")
+            self.assertIn("continuação da resposta", messages[1].text)
+            report = analyze(leads, messages, stale_hours=999999, prev_snapshot={})
+            lead = report["leads"][0]
+            self.assertEqual(lead["source"], "instagram")
+            self.assertEqual(lead["specialty"], "unhas")
+            self.assertEqual(lead["city"], "Copacabana")
+            self.assertEqual(lead["payment_type"], "particular")
+
+    def test_cli_accepts_whatsapp_export(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            export = tmp_path / "chat.txt"
+            out_f = tmp_path / "report.json"
+            export.write_text(
+                "[05/12/2026, 2:35:00 PM] John Doe: I want to schedule an appointment today\n"
+                "[05/12/2026, 2:40:00 PM] Clinic: Sure, what city do you prefer?\n",
+                encoding="utf-8",
+            )
+            subprocess.run(
+                [sys.executable, str(ROOT / "kommo_lead_analyzer.py"),
+                 "--whatsapp-export", str(export), "--business-name", "Clinic",
+                 "--whatsapp-date-order", "mdy", "--format", "json",
+                 "--output", str(out_f), "--no-delta"],
+                check=True, capture_output=True,
+            )
+            data = json.loads(out_f.read_text(encoding="utf-8"))
+            self.assertEqual(data["summary"]["total_leads"], 1)
+            self.assertEqual(data["summary"]["unanswered_leads"], 0)
+
+class WhatsAppMsgstoreDbLoadingTest(unittest.TestCase):
+    def test_loads_legacy_msgstore_db(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = pathlib.Path(tmp) / "msgstore.db"
+            conn = sqlite3.connect(db_path)
+            conn.execute("CREATE TABLE messages (key_remote_jid TEXT, key_from_me INTEGER, data TEXT, timestamp INTEGER)")
+            conn.execute(
+                "INSERT INTO messages VALUES (?, ?, ?, ?)",
+                ("5521999999999@s.whatsapp.net", 0, "Olá, vim do instagram e quero agendar em Copacabana", 1_700_000_000_000),
+            )
+            conn.execute(
+                "INSERT INTO messages VALUES (?, ?, ?, ?)",
+                ("5521999999999@s.whatsapp.net", 1, "Olá! Podemos ajudar.", 1_700_000_060_000),
+            )
+            conn.commit()
+            conn.close()
+
+            leads, messages = load_whatsapp_msgstore_db(str(db_path))
+
+            self.assertEqual(len(leads), 1)
+            self.assertEqual(len(messages), 2)
+            self.assertEqual(messages[0].direction, "incoming")
+            self.assertEqual(messages[1].direction, "outgoing")
+            report = analyze(leads, messages, stale_hours=999999, prev_snapshot={})
+            lead = report["leads"][0]
+            self.assertEqual(lead["source"], "instagram")
+            self.assertEqual(lead["city"], "Copacabana")
+
+    def test_rejects_crypt14_with_clear_message(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            crypt = pathlib.Path(tmp) / "msgstore.db.crypt14"
+            crypt.write_bytes(b"encrypted")
+            with self.assertRaises(ValueError) as ctx:
+                load_whatsapp_msgstore_db(str(crypt))
+            self.assertIn("backup criptografado", str(ctx.exception))
+            self.assertIn("msgstore.db", str(ctx.exception))
+
+    def test_cli_accepts_msgstore_db_alias(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            db_path = tmp_path / "msgstore.db"
+            out_f = tmp_path / "report.json"
+            conn = sqlite3.connect(db_path)
+            conn.execute("CREATE TABLE messages (key_remote_jid TEXT, key_from_me INTEGER, data TEXT, timestamp INTEGER)")
+            conn.execute("INSERT INTO messages VALUES (?, ?, ?, ?)", ("lead@s.whatsapp.net", 0, "quero agendar hoje", 1_700_000_000_000))
+            conn.execute("INSERT INTO messages VALUES (?, ?, ?, ?)", ("lead@s.whatsapp.net", 1, "ok", 1_700_000_030_000))
+            conn.commit()
+            conn.close()
+            subprocess.run(
+                [sys.executable, str(ROOT / "kommo_lead_analyzer.py"),
+                 "--msgstore-db", str(db_path), "--format", "json",
+                 "--output", str(out_f), "--no-delta"],
+                check=True, capture_output=True,
+            )
+            data = json.loads(out_f.read_text(encoding="utf-8"))
+            self.assertEqual(data["summary"]["total_leads"], 1)
+            self.assertEqual(data["summary"]["unanswered_leads"], 0)
+
 
 
 # ---------------------------------------------------------------------------
