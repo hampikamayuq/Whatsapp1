@@ -16,11 +16,13 @@ import hmac
 import json
 import os
 import re
+import sqlite3
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from typing import Any, Iterable
@@ -225,6 +227,7 @@ BOT_STAGE_LABELS: dict[int, str] = {
 TEXT_KEYS = ("text", "message", "body", "comment", "note", "content", "value")
 TIME_KEYS = ("created_at", "updated_at", "date", "timestamp", "createdAt", "time")
 LEAD_ID_KEYS = ("lead_id", "entity_id", "parent_id", "id_lead", "leadId")
+DEFAULT_WHATSAPP_BUSINESS_NAMES = ("clínica qara", "clinica qara", "qara", "você", "voce", "you", "eu", "me")
 
 # Kommo note_type integers → direction
 # 4 = incoming call, 10 = outgoing call, 25 = incoming SMS, 26 = outgoing SMS,
@@ -312,6 +315,320 @@ def read_json_or_csv(path: str) -> list[dict[str, Any]]:
             if isinstance(value, list):
                 return [item for item in value if isinstance(item, dict)]
     raise ValueError(f"Unsupported data shape in {path}")
+
+
+def _stable_whatsapp_lead_id(source_name: str) -> str:
+    """Return a deterministic lead id for a WhatsApp exported conversation."""
+    base = os.path.splitext(os.path.basename(source_name))[0].strip() or source_name
+    slug = re.sub(r"[^0-9A-Za-zÀ-ÿ]+", "-", base).strip("-").lower()
+    if slug:
+        return "wa-" + slug[:60]
+    return "wa-" + hashlib.sha1(source_name.encode("utf-8")).hexdigest()[:12]
+
+
+def _read_text_file_best_effort(path: str) -> str:
+    for encoding in ("utf-8-sig", "utf-16", "latin-1"):
+        try:
+            with open(path, "r", encoding=encoding) as handle:
+                return handle.read()
+        except UnicodeError:
+            continue
+    with open(path, "rb") as handle:
+        return handle.read().decode("utf-8", errors="replace")
+
+
+def _iter_whatsapp_text_exports(path: str) -> list[tuple[str, str]]:
+    """Return (name, text) pairs from a .txt file, directory, or .zip export."""
+    if os.path.isdir(path):
+        exports: list[tuple[str, str]] = []
+        for root, _, files in os.walk(path):
+            for filename in sorted(files):
+                if filename.lower().endswith(".txt"):
+                    full_path = os.path.join(root, filename)
+                    exports.append((full_path, _read_text_file_best_effort(full_path)))
+        return exports
+    if zipfile.is_zipfile(path):
+        exports = []
+        with zipfile.ZipFile(path) as archive:
+            for name in sorted(archive.namelist()):
+                if name.lower().endswith(".txt") and not name.endswith("/"):
+                    raw = archive.read(name)
+                    for encoding in ("utf-8-sig", "utf-16", "latin-1"):
+                        try:
+                            text = raw.decode(encoding)
+                            break
+                        except UnicodeError:
+                            continue
+                    else:
+                        text = raw.decode("utf-8", errors="replace")
+                    exports.append((name, text))
+        return exports
+    return [(path, _read_text_file_best_effort(path))]
+
+
+_WHATSAPP_LINE_PATTERNS = (
+    re.compile(r"^\[(?P<date>[^\]]+)]\s+(?P<sender>[^:]+):\s?(?P<text>.*)$"),
+    re.compile(r"^(?P<date>\d{1,2}/\d{1,2}/\d{2,4}),?\s+(?P<time>\d{1,2}:\d{2}(?::\d{2})?(?:\s?[AP]M)?)\s+-\s+(?P<sender>[^:]+):\s?(?P<text>.*)$", re.IGNORECASE),
+)
+
+
+def _parse_whatsapp_timestamp(date_part: str, date_order: str = "dmy") -> int | None:
+    normalized = date_part.strip().replace("\u202f", " ").replace("\xa0", " ")
+    normalized = re.sub(r"\s+", " ", normalized)
+    formats = []
+    if date_order == "mdy":
+        formats.extend(["%m/%d/%Y, %I:%M:%S %p", "%m/%d/%Y, %I:%M %p", "%m/%d/%y, %I:%M:%S %p", "%m/%d/%y, %I:%M %p"])
+        formats.extend(["%m/%d/%Y, %H:%M:%S", "%m/%d/%Y, %H:%M", "%m/%d/%y, %H:%M:%S", "%m/%d/%y, %H:%M"])
+    else:
+        formats.extend(["%d/%m/%Y, %H:%M:%S", "%d/%m/%Y, %H:%M", "%d/%m/%y, %H:%M:%S", "%d/%m/%y, %H:%M"])
+        formats.extend(["%d/%m/%Y, %I:%M:%S %p", "%d/%m/%Y, %I:%M %p", "%d/%m/%y, %I:%M:%S %p", "%d/%m/%y, %I:%M %p"])
+    for fmt in formats:
+        try:
+            return int(dt.datetime.strptime(normalized, fmt).replace(tzinfo=dt.timezone.utc).timestamp())
+        except ValueError:
+            continue
+    return parse_timestamp(normalized)
+
+
+def _match_whatsapp_line(line: str, date_order: str = "dmy") -> dict[str, Any] | None:
+    for pattern in _WHATSAPP_LINE_PATTERNS:
+        match = pattern.match(line)
+        if not match:
+            continue
+        data = match.groupdict()
+        date_part = data["date"]
+        if data.get("time"):
+            date_part = date_part + ", " + data["time"]
+        return {
+            "created_at": _parse_whatsapp_timestamp(date_part, date_order=date_order),
+            "sender": data["sender"].strip(),
+            "text": data.get("text", "").strip(),
+        }
+    return None
+
+
+def load_whatsapp_exports(
+    path: str,
+    business_names: Iterable[str] | None = None,
+    date_order: str = "dmy",
+) -> tuple[dict[str, Lead], list[Message]]:
+    """Load WhatsApp .txt exports from a file, folder, or .zip into analyzer entities.
+
+    WhatsApp exports are one conversation per text file. Each file becomes one
+    lead, and messages sent by names in ``business_names`` are marked as outgoing.
+    Multiline messages are appended to the previous parsed message.
+    """
+    normalized_business_names = {
+        name.strip().lower()
+        for name in (business_names or DEFAULT_WHATSAPP_BUSINESS_NAMES)
+        if name and name.strip()
+    }
+    leads: dict[str, Lead] = {}
+    messages: list[Message] = []
+
+    for export_name, export_text in _iter_whatsapp_text_exports(path):
+        lead_id = _stable_whatsapp_lead_id(export_name)
+        current_message: Message | None = None
+        first_sender = ""
+        first_ts: int | None = None
+
+        for raw_line in export_text.splitlines():
+            line = raw_line.strip("\ufeff")
+            parsed = _match_whatsapp_line(line, date_order=date_order)
+            if not parsed:
+                if current_message and line.strip():
+                    current_message.text = normalize_text(current_message.text + "\n" + line.strip())
+                continue
+
+            sender = parsed["sender"]
+            text = normalize_text(parsed["text"])
+            if not text:
+                continue
+            sender_lower = sender.lower()
+            direction = "outgoing" if sender_lower in normalized_business_names else "incoming"
+            if not first_sender and direction == "incoming":
+                first_sender = sender
+            if first_ts is None and parsed["created_at"]:
+                first_ts = parsed["created_at"]
+            current_message = Message(
+                lead_id=lead_id,
+                text=text,
+                created_at=parsed["created_at"],
+                direction=direction,
+                raw={"_source": "whatsapp_export", "export_name": export_name, "sender": sender},
+            )
+            messages.append(current_message)
+
+        lead_name = first_sender or os.path.splitext(os.path.basename(export_name))[0] or lead_id
+        leads[lead_id] = Lead(
+            id=lead_id,
+            name=lead_name,
+            created_at=first_ts,
+            raw={"_source": "whatsapp_export", "export_name": export_name},
+        )
+
+    return leads, messages
+
+
+class EncryptedWhatsAppBackupError(ValueError):
+    """Raised when a WhatsApp encrypted backup is provided without decryption."""
+
+
+def _sqlite_tables(conn: sqlite3.Connection) -> set[str]:
+    rows = conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    return {str(row[0]) for row in rows}
+
+
+def _sqlite_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    return {str(row[1]) for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+
+
+def _first_existing_column(columns: set[str], candidates: Iterable[str]) -> str | None:
+    for candidate in candidates:
+        if candidate in columns:
+            return candidate
+    return None
+
+
+def _whatsapp_db_lead_name(jid: str) -> str:
+    clean = jid.strip()
+    if "@" in clean:
+        clean = clean.split("@", 1)[0]
+    return clean or "Conversa WhatsApp"
+
+
+def _load_legacy_msgstore_messages(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    columns = _sqlite_columns(conn, "messages")
+    text_col = _first_existing_column(columns, ("data", "text_data", "message_text", "text"))
+    jid_col = _first_existing_column(columns, ("key_remote_jid", "remote_jid", "chat_jid", "jid"))
+    from_me_col = _first_existing_column(columns, ("key_from_me", "from_me"))
+    timestamp_col = _first_existing_column(columns, ("timestamp", "received_timestamp", "receipt_server_timestamp"))
+    if not text_col or not jid_col:
+        return []
+    select_from_me = from_me_col or "0"
+    select_timestamp = timestamp_col or "NULL"
+    query = (
+        f"SELECT {jid_col} AS jid, {select_from_me} AS from_me, "
+        f"{text_col} AS text, {select_timestamp} AS created_at "
+        "FROM messages "
+        f"WHERE {text_col} IS NOT NULL AND TRIM(CAST({text_col} AS TEXT)) != ''"
+    )
+    return [dict(row) for row in conn.execute(query)]
+
+
+def _load_modern_msgstore_messages(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    tables = _sqlite_tables(conn)
+    columns = _sqlite_columns(conn, "message")
+    text_col = _first_existing_column(columns, ("text_data", "data", "message_text", "text"))
+    from_me_col = _first_existing_column(columns, ("from_me", "key_from_me"))
+    timestamp_col = _first_existing_column(columns, ("timestamp", "received_timestamp", "receipt_server_timestamp"))
+    if not text_col:
+        return []
+    select_from_me = "m." + from_me_col if from_me_col else "0"
+    select_timestamp = "m." + timestamp_col if timestamp_col else "NULL"
+
+    if "chat_row_id" in columns and "chat" in tables:
+        chat_columns = _sqlite_columns(conn, "chat")
+        if "jid_row_id" in chat_columns and "jid" in tables:
+            jid_columns = _sqlite_columns(conn, "jid")
+            raw_expr = "j.raw_string" if "raw_string" in jid_columns else "NULL"
+            user_expr = "j.user" if "user" in jid_columns else "NULL"
+            server_expr = "j.server" if "server" in jid_columns else "NULL"
+            subject_expr = "c.subject" if "subject" in chat_columns else "NULL"
+            jid_expr = f"COALESCE({raw_expr}, {user_expr} || '@' || {server_expr}, {subject_expr}, CAST(c._id AS TEXT))"
+            query = (
+                f"SELECT {jid_expr} AS jid, {select_from_me} AS from_me, "
+                f"m.{text_col} AS text, {select_timestamp} AS created_at "
+                "FROM message m "
+                "LEFT JOIN chat c ON m.chat_row_id = c._id "
+                "LEFT JOIN jid j ON c.jid_row_id = j._id "
+                f"WHERE m.{text_col} IS NOT NULL AND TRIM(CAST(m.{text_col} AS TEXT)) != ''"
+            )
+            return [dict(row) for row in conn.execute(query)]
+        if "subject" in chat_columns:
+            query = (
+                f"SELECT COALESCE(c.subject, CAST(c._id AS TEXT)) AS jid, {select_from_me} AS from_me, "
+                f"m.{text_col} AS text, {select_timestamp} AS created_at "
+                "FROM message m "
+                "LEFT JOIN chat c ON m.chat_row_id = c._id "
+                f"WHERE m.{text_col} IS NOT NULL AND TRIM(CAST(m.{text_col} AS TEXT)) != ''"
+            )
+            return [dict(row) for row in conn.execute(query)]
+
+    jid_col = _first_existing_column(columns, ("key_remote_jid", "remote_jid", "chat_jid", "jid"))
+    if not jid_col:
+        return []
+    query = (
+        f"SELECT m.{jid_col} AS jid, {select_from_me} AS from_me, "
+        f"m.{text_col} AS text, {select_timestamp} AS created_at "
+        "FROM message m "
+        f"WHERE m.{text_col} IS NOT NULL AND TRIM(CAST(m.{text_col} AS TEXT)) != ''"
+    )
+    return [dict(row) for row in conn.execute(query)]
+
+
+def load_whatsapp_msgstore_db(path: str) -> tuple[dict[str, Lead], list[Message]]:
+    """Load messages from a decrypted WhatsApp msgstore SQLite database.
+
+    Encrypted backups such as ``msgstore.db.crypt14`` cannot be read directly by
+    this dependency-free tool. Restore/export them in WhatsApp or decrypt them
+    outside the analyzer into a SQLite ``msgstore.db`` file first.
+    """
+    if path.lower().endswith((".crypt12", ".crypt14", ".crypt15")):
+        raise EncryptedWhatsAppBackupError(
+            "O arquivo informado é um backup criptografado do WhatsApp. "
+            "Este analisador lê msgstore.db já descriptografado (SQLite), mas "
+            "não descriptografa .crypt14/.crypt15. Restaure o backup no WhatsApp "
+            "e exporte as conversas, ou forneça um msgstore.db descriptografado."
+        )
+
+    leads: dict[str, Lead] = {}
+    messages: list[Message] = []
+    db_uri = "file:" + urllib.parse.quote(os.path.abspath(path)) + "?mode=ro"
+    try:
+        conn = sqlite3.connect(db_uri, uri=True)
+    except sqlite3.Error as exc:
+        raise ValueError("Não foi possível abrir o banco WhatsApp: " + str(exc)) from exc
+    conn.row_factory = sqlite3.Row
+    try:
+        tables = _sqlite_tables(conn)
+        rows: list[dict[str, Any]] = []
+        if "message" in tables:
+            rows = _load_modern_msgstore_messages(conn)
+        if not rows and "messages" in tables:
+            rows = _load_legacy_msgstore_messages(conn)
+        if not rows:
+            raise ValueError(
+                "Não encontrei mensagens de texto em tabelas compatíveis "
+                "('message' ou 'messages') dentro do msgstore.db."
+            )
+        for row in rows:
+            jid = str(row.get("jid") or "").strip()
+            text = normalize_text(row.get("text"))
+            if not jid or not text:
+                continue
+            lead_id = _stable_whatsapp_lead_id("db:" + jid)
+            created_at = parse_timestamp(row.get("created_at"))
+            direction = "outgoing" if str(row.get("from_me") or "0") in {"1", "true", "True"} else "incoming"
+            if lead_id not in leads:
+                leads[lead_id] = Lead(
+                    id=lead_id,
+                    name=_whatsapp_db_lead_name(jid),
+                    created_at=created_at,
+                    raw={"_source": "whatsapp_msgstore_db", "jid": jid},
+                )
+            elif leads[lead_id].created_at is None or (created_at and created_at < (leads[lead_id].created_at or created_at)):
+                leads[lead_id].created_at = created_at
+            messages.append(Message(
+                lead_id=lead_id,
+                text=text,
+                created_at=created_at,
+                direction=direction,
+                raw={"_source": "whatsapp_msgstore_db", "jid": jid},
+            ))
+    finally:
+        conn.close()
+    return leads, messages
 
 
 # ---------------------------------------------------------------------------
@@ -1685,16 +2002,37 @@ def fetch_whatsapp_notes_per_lead(
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Analisa leads e mensagens do Kommo para priorizar follow-up — Clínica QARA."
+        description="Analisa leads e mensagens do Kommo ou WhatsApp para priorizar follow-up — Clínica QARA."
     )
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--leads-file", help="Arquivo JSON/CSV com leads exportados do Kommo.")
+    source.add_argument("--whatsapp-export", help="Arquivo .txt, pasta ou .zip com conversas exportadas do WhatsApp.")
+    source.add_argument(
+        "--whatsapp-db",
+        "--msgstore-db",
+        dest="whatsapp_db",
+        help="Arquivo msgstore.db descriptografado do WhatsApp (SQLite). "
+             "Alias: --msgstore-db. .crypt14 não é descriptografado por esta ferramenta.",
+    )
     source.add_argument(
         "--from-api",
         action="store_true",
         help="Busca leads e notas pela API usando KOMMO_SUBDOMAIN e KOMMO_ACCESS_TOKEN.",
     )
     parser.add_argument("--messages-file", help="Arquivo JSON/CSV com mensagens ou notas. Obrigatório com --leads-file.")
+    parser.add_argument(
+        "--business-name",
+        action="append",
+        default=[],
+        help="Nome que identifica mensagens enviadas pela clínica em exports do WhatsApp. "
+             "Pode ser usado várias vezes. Padrão: Clínica QARA/QARA/Você.",
+    )
+    parser.add_argument(
+        "--whatsapp-date-order",
+        choices=("dmy", "mdy"),
+        default="dmy",
+        help="Ordem de data dos exports do WhatsApp: dmy para Brasil/Europa ou mdy para EUA (padrão: dmy).",
+    )
     parser.add_argument("--output", default="kommo_analysis.md", help="Caminho do relatório de saída.")
     parser.add_argument(
         "--format",
@@ -2006,6 +2344,24 @@ def main(argv: list[str] | None = None) -> int:
         )
         name_map = fetch_pipeline_names(subdomain, token)
         overdue_task_lead_ids = fetch_overdue_task_lead_ids(subdomain, token)
+    elif args.whatsapp_export:
+        business_names = list(DEFAULT_WHATSAPP_BUSINESS_NAMES) + list(args.business_name or [])
+        leads, messages = load_whatsapp_exports(
+            args.whatsapp_export,
+            business_names=business_names,
+            date_order=args.whatsapp_date_order,
+        )
+        if not messages:
+            print("Nenhuma mensagem do WhatsApp foi encontrada no export informado.", file=sys.stderr)
+            return 2
+        print(f"Conversas WhatsApp carregadas: {len(leads)} leads + {len(messages)} mensagens")
+    elif args.whatsapp_db:
+        try:
+            leads, messages = load_whatsapp_msgstore_db(args.whatsapp_db)
+        except (EncryptedWhatsAppBackupError, ValueError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        print(f"Banco WhatsApp carregado: {len(leads)} conversas + {len(messages)} mensagens")
     else:
         if not args.messages_file:
             print("--messages-file é obrigatório quando --leads-file é usado.", file=sys.stderr)
